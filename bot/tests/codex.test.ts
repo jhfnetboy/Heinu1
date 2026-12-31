@@ -150,6 +150,9 @@ test('pending messages block switching and Codex quota errors offer explicit fal
   const oldWs = CONFIG.WORKSPACES_FILE;
   CONFIG.WORKSPACES_FILE=path.join(dir,'quota-workspaces.json');
   fs.writeFileSync(CONFIG.WORKSPACES_FILE,JSON.stringify({default:'blog',workspaces:{blog:{path:dir,description:'test'}}}));
+  const oldClaude = CONFIG.CLAUDE_BIN;
+  CONFIG.CLAUDE_BIN = path.join(__dirname,'fixtures/claude.cjs');
+  fs.chmodSync(CONFIG.CLAUDE_BIN,0o755);
   const store = new SessionStore(path.join(dir,'quota.db'),'codex');
   const replies: string[] = [];
   const sender = {send:async (_u:string,_c:string,text:string)=>{replies.push(text);},sendTyping:async()=>{}} as unknown as Sender;
@@ -164,11 +167,20 @@ test('pending messages block switching and Codex quota errors offer explicit fal
     await router.handle(message('/model terra high'));
     assert.notEqual(store.preferences('user').codexModel,'gpt-5.6-terra');
     await router.handle(message('/stop'));
+    // 未动工具就额度失败 → 自动用 Claude 重跑一次；这里假 Claude 也额度用完，最终仍提示手动切换
     await (router as any).runTask('user',JSON.stringify({mode:'quota',log}));
     assert(replies.at(-1)?.includes('/backend claude'));
     assert.equal(store.preferences('user').provider,'codex');
+    const runs=fs.readFileSync(log,'utf8').trim().split('\n').map(l=>JSON.parse(l));
+    assert.equal(runs.length,2);
+    assert.equal(runs[1].backend,'claude');
+    assert(!runs[1].args.includes('--resume'));
+    // 已经动过工具才额度失败 → 不重跑
+    fs.writeFileSync(log,'');
+    await (router as any).runTask('user',JSON.stringify({mode:'quota-after-tool',log}));
+    assert(replies.at(-1)?.includes('/backend claude'));
     assert.equal(fs.readFileSync(log,'utf8').trim().split('\n').length,1);
-  } finally { CONFIG.WORKSPACES_FILE=oldWs; store.close(); }
+  } finally { CONFIG.WORKSPACES_FILE=oldWs; CONFIG.CLAUDE_BIN=oldClaude; store.close(); }
 });
 
 test('/stop kills a command child as well as the Codex process', async () => {
