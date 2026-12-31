@@ -50,7 +50,7 @@ export const CONFIG = {
   CODEX_APPROVAL_POLICY: 'never', // headless WeChat tasks cannot answer CLI approval prompts
 
   CLAUDE_BIN:             process.env.CLAUDE_BIN || 'claude',
-  CLAUDE_MODEL:           process.env.CLAUDE_MODEL || 'claude-sonnet-4-6',
+  CLAUDE_MODEL:           process.env.CLAUDE_MODEL || 'claude-opus-5-6',
   CLAUDE_PERMISSION_MODE: process.env.CLAUDE_PERMISSION_MODE || 'bypassPermissions',
 
   MAX_MSG_LEN: 1800,
