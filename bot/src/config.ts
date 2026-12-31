@@ -49,8 +49,10 @@ export const CONFIG = {
   CODEX_SANDBOX_MODE: process.env.CODEX_SANDBOX_MODE || 'danger-full-access',
   CODEX_APPROVAL_POLICY: 'never', // headless WeChat tasks cannot answer CLI approval prompts
 
+  // Codex 额度用完且尚未执行任何工具时，自动改用 Claude（CLAUDE_MODEL）重跑；设 0 关闭
+  CODEX_QUOTA_FALLBACK:   process.env.CODEX_QUOTA_FALLBACK !== '0',
   CLAUDE_BIN:             process.env.CLAUDE_BIN || 'claude',
-  CLAUDE_MODEL:           process.env.CLAUDE_MODEL || 'claude-sonnet-4-6',
+  CLAUDE_MODEL:           process.env.CLAUDE_MODEL || 'claude-opus-5-6',
   CLAUDE_PERMISSION_MODE: process.env.CLAUDE_PERMISSION_MODE || 'bypassPermissions',
 
   MAX_MSG_LEN: 1800,

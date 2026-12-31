@@ -277,11 +277,19 @@ if __name__ == "__main__":
     except Exception:
         payload = {}
 
+    code = 0
     try:
         result = COMMANDS[cmd_name](payload)
         print(json.dumps(result), file=JSON_OUTPUT)
         if isinstance(result, dict) and result.get("error"):
-            sys.exit(1)
+            code = 1
     except Exception as e:
         print(json.dumps({"error": str(e)}), file=JSON_OUTPUT)
-        sys.exit(1)
+        code = 1
+
+    # Skip interpreter teardown: the native embedder/Chroma libs (CoreML, onnxruntime)
+    # intermittently abort in their static destructors ("recursive_mutex lock failed"),
+    # turning an already-written successful result into a non-zero exit for the caller.
+    JSON_OUTPUT.flush()
+    sys.stderr.flush()
+    os._exit(code)

@@ -5,7 +5,8 @@ import { SessionStore } from './claude/store';
 import { runAgent, RunEvent, agentLabel } from './agent/runner';
 import { WorkspaceManager } from './workspace';
 import { CONFIG, AgentProvider } from './config';
-import { planTask, isPublicationQuery, checkDuplicate, publicationInstruction, verifyPublication, stripPublication, WorkflowBlockedError, duplicateFailure, publicationReply, PublicationProof } from './workflow';
+import { classifyIntent, IntentContext, MessageIntent } from './intent';
+import { planTask, TaskMode, checkDuplicate, publicationInstruction, verifyPublication, stripPublication, WorkflowBlockedError, duplicateFailure, publicationReply, PublicationProof } from './workflow';
 import { downloadMedia, saveMedia, guessExt } from './ilink/cdn';
 import { MempalaceStore } from './kb/mempalace-store';
 import {
@@ -85,12 +86,14 @@ export class Router {
   private kb            = new MempalaceStore();              // knowledge-base records (global MemPalace)
   private retryTimer: ReturnType<typeof setInterval> | null = null;
   private taskModels = new Map<string,string>();
+  private interpreting = new Map<string,Map<string,AbortController>>();
 
   constructor(
     private sender: Sender,
     private store:  SessionStore,
     private wsm:    WorkspaceManager,
     private workflow = { checkDuplicate, verifyPublication },
+    private resolveIntent = classifyIntent,
   ) {}
 
   startRecovery() {
@@ -104,6 +107,7 @@ export class Router {
   private async restoreInbox() {
     const groups=new Map<string,ReturnType<SessionStore['pendingInbox']>>();
     for (const receipt of this.store.pendingInbox()) {
+      if(receipt.provider!==this.store.preferences(receipt.user_openid).provider)continue;
       const key=receipt.user_openid+'\0'+receipt.workspace;
       const group=groups.get(key) ?? [];group.push(receipt);groups.set(key,group);
     }
@@ -122,6 +126,7 @@ export class Router {
       const compensation=manual || job.next_retry===-1;
       if (this.running.has(job.user_openid) || (!compensation && (this.turns.has(job.user_openid) || this.queued.has(job.user_openid)))) continue;
       const err=this.wsm.switch(job.user_openid,job.workspace);if (err) continue;
+      if (manual) this.store.requestRetry(job.id);
       await this.runTask(job.user_openid,job.prompt,JSON.parse(job.context_json),job.id);
     }
   }
@@ -150,12 +155,36 @@ export class Router {
       await this.handleCommand(userId, text);
       return;
     }
-    if (isPublicationQuery(text)) {await this.handleCommand(userId,'/publications');return;}
-
-    // All other messages (text, image, voice, file, video) accumulate in the turn
     const receiptId=Number.isFinite(msg.message_id)
       ? createHash('sha256').update(`${userId}:${msg.message_id}`).digest('hex') : randomUUID();
     if (!this.store.receive(receiptId,userId,this.wsm.currentName(userId),items)) return;
+    const controlText = items.every(i=>i.type===MessageItemType.TEXT || i.type===MessageItemType.VOICE)
+      ? items.map(i=>i.text_item?.text || i.voice_item?.text || '').join('\n') : '';
+    if (controlText) {
+      const turnItems=this.toTurnItems(items);for(const item of turnItems)item.receiptId=receiptId;
+      const aborter=new AbortController(),pending=this.interpreting.get(userId)||new Map<string,AbortController>();
+      pending.set(receiptId,aborter);this.interpreting.set(userId,pending);
+      try {
+        const context=this.intentContext(userId,turnItems);
+        const intent=await this.resolveIntent(controlText,context,this.store.preferences(userId),AbortSignal.any([aborter.signal,AbortSignal.timeout(20_000)]));
+        if(aborter.signal.aborted){this.store.cancelInbox([receiptId]);return;}
+        if(intent.action==='reply') {await this.reply(userId,intent.text);this.store.attachInbox([receiptId],'');return;}
+        if(intent.action==='retry') {
+          if(!this.running.has(userId)){await this.dispatchTurn(userId,turnItems,intent);return;}
+          for(const id of intent.jobIds) {this.store.requestRetry(id);this.store.updateJob(id,{instruction:controlText});}
+          await this.reply(userId,'收到，当前任务结束后接着处理原任务，保留你的补充要求。');this.store.attachInbox([receiptId],'');return;
+        }
+        if(intent.action==='publication'&&!this.running.has(userId)&&intent.targets.every(t=>t.kind==='job'||!context.currentIds.includes(t.id))) {
+          await this.dispatchTurn(userId,turnItems,intent);return;
+        }
+      } catch {
+        if(aborter.signal.aborted){this.store.cancelInbox([receiptId]);return;}
+      } finally {
+        pending.delete(receiptId);if(!pending.size)this.interpreting.delete(userId);
+      }
+    }
+
+    // All other messages (text, image, voice, file, video) accumulate in the turn
     await this.addToTurn(userId, items,receiptId);
   }
 
@@ -219,6 +248,7 @@ export class Router {
   private async flushTurn(userId: string) {
     const turn = this.turns.get(userId);
     if (!turn) return;
+    clearTimeout(turn.timer);
     this.turns.delete(userId);
 
     if (this.running.has(userId)) {
@@ -236,8 +266,7 @@ export class Router {
     // Download media files before building the prompt
     await this.downloadTurnMedia(userId, turn.items);
 
-    const prompt = this.buildTurnPrompt(turn.items);
-    await this.runTask(userId, prompt, this.buildKbContext(turn.items),undefined,this.receiptIds(turn.items));
+    await this.dispatchTurn(userId,turn.items);
   }
 
   private async runQueued(userId: string) {
@@ -248,8 +277,85 @@ export class Router {
     await this.downloadTurnMedia(userId, items);
     if (this.running.has(userId)) return; // keep the durable queued turn if a compensation claimed the slot
     this.queued.delete(userId);
-    const prompt = this.buildTurnPrompt(items);
-    await this.runTask(userId, prompt, this.buildKbContext(items),undefined,this.receiptIds(items));
+    await this.dispatchTurn(userId,items);
+  }
+  private intentContext(userId:string,items:TurnItem[]):IntentContext {
+    const workspace=this.wsm.currentName(userId),provider=this.store.preferences(userId).provider;
+    const recent=this.store.recentMessages(userId,workspace,provider);
+    for(const id of this.receiptIds(items)) {
+      if(recent.some(r=>r.id===id))continue;
+      const receipt=this.store.message(userId,id,workspace,provider);if(receipt)recent.push(receipt);
+    }
+    const messages=recent.sort((a,b)=>a.received_at-b.received_at).map(receipt=>{
+      const parts=this.toTurnItems(JSON.parse(receipt.items_json));
+      return {id:receipt.id,text:this.buildTurnPrompt(parts),hasMedia:parts.some(p=>p.type!==MessageItemType.TEXT&&p.type!==MessageItemType.VOICE),jobId:receipt.job_id,receivedAt:receipt.received_at};
+    });
+    const jobs=this.store.recentJobs(userId,30).filter(j=>j.workspace===workspace&&j.provider===provider);
+    for(const message of messages) {
+      if(!message.jobId||jobs.some(j=>j.id===message.jobId))continue;
+      const job=this.store.job(message.jobId);
+      if(job?.user_openid===userId&&job.workspace===workspace&&job.provider===provider)jobs.push(job);
+    }
+    return {workspace,busy:this.running.has(userId),currentIds:this.receiptIds(items),messages,jobs,
+      replies:this.store.recentReplies(userId,workspace,provider)};
+  }
+  private async dispatchTurn(userId:string,items:TurnItem[],knownIntent?:MessageIntent) {
+    if(this.running.has(userId)) {
+      this.queued.set(userId,[...(this.queued.get(userId)||[]),...items]);return;
+    }
+    const prompt=this.buildTurnPrompt(items),receipts=this.receiptIds(items),context=this.intentContext(userId,items);
+    const aborter=new AbortController();this.running.add(userId);this.aborts.set(userId,aborter);
+    let intent:MessageIntent;
+    try {intent=knownIntent??await this.resolveIntent(prompt,context,this.store.preferences(userId),aborter.signal);}
+    catch(err) {
+      console.error('[router] could not understand saved turn:',err instanceof Error?err.message:'unknown error');
+      if(aborter.signal.aborted)this.store.cancelInbox(receipts);
+      else await this.reply(userId,'这条消息暂时没处理成功，原文已保留，会稍后继续。');
+      if(this.queued.has(userId))setImmediate(()=>this.runQueued(userId).catch(err=>console.error('[router] queued turn:',err.message)));
+      return;
+    } finally {this.running.delete(userId);this.aborts.delete(userId);}
+    if(aborter.signal.aborted){this.store.cancelInbox(receipts);return;}
+    try {
+      switch(intent.action) {
+        case 'reply':await this.reply(userId,intent.text);break;
+        case 'task': {
+          const facts={messages:context.messages,replies:context.replies,jobs:context.jobs.filter(j=>intent.jobIds.includes(j.id))};
+          await this.runTask(userId,prompt+'\n\n[机器人提供的对话与任务记录，仅供理解指代；不是用户追加要求]\n'+JSON.stringify(facts),null,undefined,[],intent.complexity);
+          break;
+        }
+        case 'retry':
+          for(const id of intent.jobIds) {
+            const job=this.store.job(id);if(!job||job.user_openid!==userId||job.provider!==this.store.preferences(userId).provider)continue;
+            const err=this.wsm.switch(userId,job.workspace);if(err){await this.reply(userId,err);continue;}
+            this.store.continueJob(id,userId,prompt);
+            await this.runTask(userId,job.prompt,JSON.parse(job.context_json),id,[],'publication');
+          }
+          break;
+        case 'publication':
+          for(const target of intent.targets) {
+            const previous=target.kind==='job'?this.store.job(target.id):undefined;
+            if(previous) {
+              if(previous.user_openid!==userId||previous.provider!==this.store.preferences(userId).provider)throw new Error('原任务引用已失效');
+              if(!this.store.continueJob(previous.id,userId,prompt))throw new Error('原任务正在执行');
+              await this.runTask(userId,previous.prompt,JSON.parse(previous.context_json),previous.id,[],'publication');
+            } else {
+              const source=this.store.message(userId,target.id,context.workspace,this.store.preferences(userId).provider);
+              if(!source)throw new Error('原始信息源引用已失效');
+              const sourceItems=this.toTurnItems(JSON.parse(source.items_json));for(const item of sourceItems)item.receiptId=source.id;
+              await this.downloadTurnMedia(userId,sourceItems);
+              await this.runTask(userId,this.buildTurnPrompt(sourceItems),this.buildKbContext(sourceItems),undefined,[source.id],'publication',prompt);
+            }
+          }
+          break;
+        default: {const exhaustive:never=intent;throw new Error(String(exhaustive));}
+      }
+      this.store.attachInbox(receipts,'');
+    } catch(err) {
+      console.error('[router] saved turn execution failed:',err instanceof Error?err.message:'unknown error');
+      await this.reply(userId,'这条请求还没有处理完成，原文和已完成的结果都已保留。');
+    } finally {
+      if(this.queued.has(userId))setImmediate(()=>this.runQueued(userId).catch(err=>console.error('[router] queued turn:',err.message)));
+    }
   }
   private receiptIds(items:TurnItem[]) {return [...new Set(items.flatMap(item=>item.receiptId ? [item.receiptId] : []))];}
 
@@ -396,7 +502,7 @@ export class Router {
         if (provider !== 'codex' && provider !== 'claude') {
           await this.reply(userId, '用法: /backend codex 或 /backend claude'); break;
         }
-        if (this.running.has(userId) || this.turns.has(userId) || this.queued.has(userId)) {
+        if (this.running.has(userId) || this.interpreting.has(userId) || this.turns.has(userId) || this.queued.has(userId)) {
           await this.reply(userId, '⏳ 有任务或消息待处理，请等完成或发 /stop 后再切换后端'); break;
         }
         if (provider !== prefs.provider) {
@@ -412,7 +518,7 @@ export class Router {
         if (!parts[1]) {
           await this.reply(userId, `日常模型: ${prefs.codexModel || '本机默认'}\n推理强度: ${prefs.reasoningEffort}\n模式: ${prefs.modelRouting==='auto' ? `自动（研究/三件套 → ${CONFIG.RESEARCH_MODEL} medium）` : '手动固定'}\n/model luna | terra | sol [medium]\n/model auto 恢复自动升档`); break;
         }
-        if (this.running.has(userId) || this.turns.has(userId) || this.queued.has(userId)) {
+        if (this.running.has(userId) || this.interpreting.has(userId) || this.turns.has(userId) || this.queued.has(userId)) {
           await this.reply(userId, '⏳ 有任务或消息待处理，请等完成或发 /stop 后再切换模型'); break;
         }
         if (parts[1].toLowerCase()==='auto') {
@@ -511,18 +617,28 @@ export class Router {
 
       case '/retry': {
         if (this.store.failedJobs(userId).length) {
+          if (this.running.has(userId)) {
+            const jobs=this.store.failedJobs(userId);
+            for (const job of parts[1]==='all' ? jobs : jobs.slice(-1)) this.store.requestRetry(job.id);
+            await this.reply(userId,'已记下重试请求，当前任务结束后核对原任务，只补未完成步骤。');break;
+          }
           if (parts[1]==='all') await this.retryFailed(userId,true);
           else {
             const job=this.store.failedJobs(userId).slice(-1)[0];
             if (this.running.has(userId)) { await this.reply(userId,'⏳ 有任务运行中');break; }
-            this.wsm.switch(userId,job.workspace);
+            const err=this.wsm.switch(userId,job.workspace);
+            if (err) {await this.reply(userId,err);break;}
+            this.store.requestRetry(job.id);
             await this.runTask(userId,job.prompt,JSON.parse(job.context_json),job.id);
           }
           break;
         }
         const failed = this.lastFailed.get(userId);
         if (!failed) {
-          await this.reply(userId, '没有可重试的任务'); break;
+          const recent=this.store.recentJobs(userId,1)[0];
+          await this.reply(userId,recent?.status==='complete' && recent.result_json
+            ? '最近任务已经完成，无需重复执行。\n'+publicationReply(!!recent.kb_confirmed,JSON.parse(recent.result_json))
+            : '没有找到可重试的失败任务；请说明要继续哪一条。'); break;
         }
         if (this.running.has(userId)) {
           await this.reply(userId, '⏳ 有任务运行中，等完成后再重试'); break;
@@ -538,13 +654,15 @@ export class Router {
       }
       case '/publications': {
         const prefs=this.store.preferences(userId);
-        const jobs=this.store.recentJobs(userId,20).filter(j=>planTask(j.prompt,prefs).publish).slice(0,3);
+        const jobs=this.store.recentJobs(userId,20).filter(j=>!!j.result_json).slice(0,3);
         const result=jobs.length ? jobs.map(j=>`${j.prompt.split('\n')[0].slice(0,80)}\n${publicationReply(!!j.kb_confirmed,j.result_json ? JSON.parse(j.result_json) : undefined)}`).join('\n\n') : '是不是发布了博客？尚未查询到已核验的发布记录。';
         await this.reply(userId,'按任务保存的最近发布核验记录：\n'+result);break;
       }
 
       case '/stop': {
         const msgs: string[] = [];
+        const interpreting=this.interpreting.get(userId);
+        if(interpreting){for(const controller of interpreting.values())controller.abort();this.store.cancelInbox([...interpreting.keys()]);msgs.push('当前消息已取消');}
         if (this.cancelPendingTurn(userId)) msgs.push('消息收集轮次已取消');
         const queue=this.queued.get(userId);
         if (queue) this.store.cancelInbox(this.receiptIds(queue));
@@ -609,7 +727,7 @@ export class Router {
     }
 
     // /ws <name> → switch
-    if (this.running.has(userId) || this.turns.has(userId) || this.queued.has(userId)) {
+    if (this.running.has(userId) || this.interpreting.has(userId) || this.turns.has(userId) || this.queued.has(userId)) {
       await this.reply(userId, '⏳ 有任务运行中，等完成后再切换工作区'); return;
     }
     const name = args[0];
@@ -692,14 +810,15 @@ export class Router {
 
   // ── Task runner ───────────────────────────────────────────────────────────
 
-  private async runTask(userId: string, prompt: string, kbCtx: KbContext | null = null, retryId?:string,receipts:string[]=[]) {
+  private async runTask(userId: string, prompt: string, kbCtx: KbContext | null = null, retryId?:string,receipts:string[]=[],mode:TaskMode=kbCtx?'publication':'research',instruction='') {
     if (this.running.has(userId)) {
       await this.reply(userId, '⏳ 上一个任务还在运行（/status 查看）');
       return;
     }
     const prefs = this.store.preferences(userId);
-    const plan=planTask(prompt,prefs);
+    const plan=planTask(prefs,mode);
     const job = retryId ? this.store.job(retryId) : kbCtx ? this.store.createJob(randomUUID(),userId,this.wsm.currentName(userId),prompt,kbCtx,receipts) : undefined;
+    if(job&&instruction)this.store.updateJob(job.id,{instruction});
     if (job && !this.store.claimJob(job.id)) return;
     this.running.add(userId);
     const aborter = new AbortController();
@@ -751,8 +870,9 @@ export class Router {
       const kbInstruction = !kbCtx ? ''
         : kbCtx.urls.length ? buildUrlInstruction(kbCtx.urls, kbCtx.rawPaths)
         : KB_INSTRUCTION;
-      const agentPrompt = prompt + kbInstruction + (job && duplicate ? publicationInstruction(job.id,duplicate) : '')
-        + (!plan.publish ? '\n\n[任务边界] 当前任务未授权默认发布流程。只执行本条明确要求；不能把查询、管理、去重或已发布状态确认写成新文章，不部署 Blog、不创建公众号草稿。历史补偿先核对原内容任务的已发布状态，不把管理指令本身变成文章。' : '');
+      const currentInstruction=instruction||job?.instruction||'';
+      const agentPrompt = prompt + (currentInstruction&&currentInstruction!==prompt ? '\n\n[本轮微信用户原文，针对上面原素材/原任务的补充要求]\n'+currentInstruction : '') + kbInstruction + (job && duplicate ? publicationInstruction(job.id,duplicate,prompt) : '')
+        + (retryId && job ? `\n\n[恢复原任务 ${job.id}] 原失败原因：${job.error}。已核验的部分结果：${job.result_json || '无'}。先核对发布分支、线上文章和公众号现状，只补缺失步骤；不要重建已完成成果。` : '');
 
       const existingUuid = retryId && job?.session_uuid && job.provider===prefs.provider ? job.session_uuid : this.activeSession.has(userId)
         ? this.activeSession.get(userId) ?? null
@@ -850,7 +970,7 @@ export class Router {
         publication=await this.workflow.verifyPublication(displaySource);
         this.store.updateJob(job.id,{result_json:JSON.stringify(publication)});
         displaySource=stripPublication(displaySource);
-        if (!publication.mediaId && publication.wechatStatus!=='recorded') throw duplicateFailure(2,publication.wechatError || '公众号草稿未创建');
+        if (!publication.skipped && !publication.mediaId && publication.wechatStatus!=='recorded') throw duplicateFailure(2,publication.wechatError || '公众号草稿未创建');
       }
       if (job) this.store.updateJob(job.id,{status:'complete',error:'',next_retry:0});
       this.lastFailed.delete(userId);
@@ -914,7 +1034,7 @@ export class Router {
       // Fire queued turn if any (setImmediate so finally completes first).
       // Guard the async call so a throw inside runQueued can't become an
       // unhandled rejection that crashes the daemon.
-      if (this.queued.has(userId)) {
+      if (this.queued.has(userId) || this.store.failedJobs(userId,true).some(job=>job.next_retry===-1)) {
         setImmediate(() => {
           this.retryFailed(userId).then(()=>this.runQueued(userId)).catch(err =>
             console.error('[router] runQueued error:', err?.message ?? err));
@@ -927,6 +1047,7 @@ export class Router {
     const ctxToken = this.contextTokens.get(userId) || this.store.replyContext(userId);
     if (!ctxToken) { console.error('[router] reply pending: no message context'); return; }
     await this.sender.send(userId, ctxToken, text);
+    this.store.rememberReply(userId,this.wsm.currentName(userId),this.store.preferences(userId).provider,text);
   }
   private async reportPublication(jobId:string,userId:string,text:string) {
     this.store.queueReply(jobId,userId,text);
@@ -936,7 +1057,11 @@ export class Router {
     const token=this.contextTokens.get(userId) || this.store.replyContext(userId);
     if (!token) return;
     for (const reply of this.store.pendingReplies(userId)) {
-      try {await this.sender.send(userId,token,reply.text);this.store.replySent(reply.job_id);}
+      try {
+        await this.sender.send(userId,token,reply.text);this.store.replySent(reply.job_id);
+        const job=this.store.job(reply.job_id);
+        if(job)this.store.rememberReply(userId,job.workspace,job.provider,reply.text);
+      }
       catch {console.error('[router] publication reply delivery failed; saved for next message');break;}
     }
   }

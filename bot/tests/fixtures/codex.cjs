@@ -26,6 +26,11 @@ process.stdin.on('end', () => {
     event({type:'turn.failed',error:{message:'Authentication token expired'}});
     return; // even exit 0 must be treated as failure
   }
+  if (request.mode === 'quota-after-tool') {
+    event({type:'item.started',item:{id:'tool',type:'command_execution',command:'publish'}});
+    event({type:'turn.failed',error:{message:'You have hit your usage limit'}});
+    return;
+  }
   if (request.mode === 'quota') {
     event({type:'turn.failed',error:{message:'You have hit your usage limit'}});
     return;

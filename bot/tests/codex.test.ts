@@ -12,7 +12,7 @@ import { Router } from '../src/router';
 import { WorkspaceManager } from '../src/workspace';
 import { Sender } from '../src/ilink/sender';
 import { WeixinMessage } from '../src/ilink/types';
-import { planTask, isPublicationQuery, duplicateFailure, checkDuplicate, WorkflowBlockedError, verifyPublication, publicationReply } from '../src/workflow';
+import { planTask, duplicateFailure, checkDuplicate, WorkflowBlockedError, verifyPublication, publicationReply } from '../src/workflow';
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(),'heinu1-codex-test-'));
 const originalBin = CONFIG.CODEX_BIN;
@@ -150,6 +150,9 @@ test('pending messages block switching and Codex quota errors offer explicit fal
   const oldWs = CONFIG.WORKSPACES_FILE;
   CONFIG.WORKSPACES_FILE=path.join(dir,'quota-workspaces.json');
   fs.writeFileSync(CONFIG.WORKSPACES_FILE,JSON.stringify({default:'blog',workspaces:{blog:{path:dir,description:'test'}}}));
+  const oldClaude = CONFIG.CLAUDE_BIN;
+  CONFIG.CLAUDE_BIN = path.join(__dirname,'fixtures/claude.cjs');
+  fs.chmodSync(CONFIG.CLAUDE_BIN,0o755);
   const store = new SessionStore(path.join(dir,'quota.db'),'codex');
   const replies: string[] = [];
   const sender = {send:async (_u:string,_c:string,text:string)=>{replies.push(text);},sendTyping:async()=>{}} as unknown as Sender;
@@ -164,11 +167,20 @@ test('pending messages block switching and Codex quota errors offer explicit fal
     await router.handle(message('/model terra high'));
     assert.notEqual(store.preferences('user').codexModel,'gpt-5.6-terra');
     await router.handle(message('/stop'));
+    // 未动工具就额度失败 → 自动用 Claude 重跑一次；这里假 Claude 也额度用完，最终仍提示手动切换
     await (router as any).runTask('user',JSON.stringify({mode:'quota',log}));
     assert(replies.at(-1)?.includes('/backend claude'));
     assert.equal(store.preferences('user').provider,'codex');
+    const runs=fs.readFileSync(log,'utf8').trim().split('\n').map(l=>JSON.parse(l));
+    assert.equal(runs.length,2);
+    assert.equal(runs[1].backend,'claude');
+    assert(!runs[1].args.includes('--resume'));
+    // 已经动过工具才额度失败 → 不重跑
+    fs.writeFileSync(log,'');
+    await (router as any).runTask('user',JSON.stringify({mode:'quota-after-tool',log}));
+    assert(replies.at(-1)?.includes('/backend claude'));
     assert.equal(fs.readFileSync(log,'utf8').trim().split('\n').length,1);
-  } finally { CONFIG.WORKSPACES_FILE=oldWs; store.close(); }
+  } finally { CONFIG.WORKSPACES_FILE=oldWs; CONFIG.CLAUDE_BIN=oldClaude; store.close(); }
 });
 
 test('/stop kills a command child as well as the Codex process', async () => {
@@ -189,25 +201,15 @@ test('/stop kills a command child as well as the Codex process', async () => {
   assert.equal(alive,false,'tool subprocess terminated');
 });
 
-test('auto routing uses Luna for read-only replies and Sol before research/publishing; manual choice wins', () => {
+test('model decisions choose task models without parsing message keywords; manual choice wins', () => {
   const prefs={provider:'codex' as const,codexModel:'gpt-6-luna',reasoningEffort:'medium',modelRouting:'auto' as const};
-  assert.equal(planTask('只回答当前状态，不要发布',prefs).model,'gpt-6-luna');
-  assert.equal(planTask('现在用哪个模型？',prefs).model,'gpt-6-luna');
-  assert.equal(planTask('是不是发布了博客？',prefs).publish,false);
-  assert.equal(planTask('你要确定，没有重复发送blog或者公众号',prefs).publish,false);
-  assert.equal(planTask('你复用之前，不是应该查下是不是发布过么？',prefs).publish,false);
-  assert.equal(planTask('不要重复发blog',prefs).publish,false);
-  assert.equal(planTask('写一篇关于如何避免公众号重复发布的文章',prefs).publish,true);
-  assert.equal(isPublicationQuery('OpenHoopVision，上一篇blog发了没？这篇继续三件套'),false);
-  assert.equal(planTask('帮我修复微信机器人',prefs).publish,false);
-  assert.equal(planTask('检查历史消息,我记得有失败的处理,你看看,补一下',prefs).publish,false);
-  assert.equal(planTask('你帮我检查历史失败的消息。你是不是都？再次重试完成这些任务了，检查',prefs).publish,false);
-  assert.equal(planTask('为啥微信消息总是报错呢？请fix',prefs).publish,false);
-  assert.equal(planTask('检查历史消息,我记得有失败的处理,你看看,补一下',prefs).model,'gpt-6.1-sol');
-  assert.equal(planTask('https://github.com/example/project',prefs).model,'gpt-6.1-sol');
-  assert.equal(planTask('深入研究模型架构，先不要发布',prefs).model,'gpt-6.1-sol');
-  assert.equal(planTask('直接收到的文字素材',prefs).publish,true);
-  assert.equal(planTask('深入研究',{...prefs,modelRouting:'manual'}).model,'gpt-6-luna');
+  assert.equal(planTask(prefs,'routine').model,'gpt-6-luna');
+  assert.equal(planTask(prefs,'research').model,'gpt-6.1-sol');
+  assert.equal(planTask(prefs,'publication').model,'gpt-6.1-sol');
+  assert.equal(planTask(prefs,'publication').publish,true);
+  assert.equal(planTask(prefs,'routine').publish,false);
+  assert.equal(planTask(prefs,'research').publish,false);
+  assert.equal(planTask({...prefs,modelRouting:'manual'},'publication').model,'gpt-6-luna');
 });
 
 test('asking whether Blog published returns saved channel receipts without starting another article', async () => {
@@ -216,15 +218,16 @@ test('asking whether Blog published returns saved channel receipts without start
   store.updateJob(job.id,{status:'complete',kb_confirmed:1,result_json:JSON.stringify({blogUrl:'https://blog.mushroom.cv/blog/known-topic/',mediaId:'known-draft'})});
   const replies:string[]=[];
   const sender={send:async(_u:string,_c:string,text:string)=>{replies.push(text);},sendTyping:async()=>{}} as unknown as Sender;
-  const router=new Router(sender,store,new WorkspaceManager());
+  const router=new Router(sender,store,new WorkspaceManager(),undefined,async()=>({action:'reply',text:publicationReply(true,{blogUrl:'https://blog.mushroom.cv/blog/known-topic/',mediaId:'known-draft'})}));
   try {
     await router.handle({message_id:78,from_user_id:'user',context_token:'context',item_list:[{type:1,text_item:{text:'是不是发布了博客？'}}]} as WeixinMessage);
+    await (router as any).flushTurn('user');
     assert(replies.at(-1)?.includes('是不是发布了博客？是'));assert(replies.at(-1)?.includes('https://blog.mushroom.cv/blog/known-topic/'));
     assert(replies.at(-1)?.includes('known-draft'));assert.equal(store.pendingInbox().length,0);assert.equal((router as any).turns.size,0);
   } finally {store.close();}
 });
 
-test('duplicate-publication control reaches the agent with a non-publishing boundary and no publisher invocation', async () => {
+test('duplicate-publication control preserves user instructions without injecting a publishing prohibition', async () => {
   const oldWs=CONFIG.WORKSPACES_FILE;CONFIG.WORKSPACES_FILE=path.join(dir,'dedup-control-workspaces.json');
   fs.writeFileSync(CONFIG.WORKSPACES_FILE,JSON.stringify({default:'blog',workspaces:{blog:{path:dir,description:'test'}}}));
   const store=new SessionStore(path.join(dir,'dedup-control.db'),'codex'),replies:string[]=[];
@@ -236,10 +239,10 @@ test('duplicate-publication control reaches the agent with a non-publishing boun
   (router as any).kb={insert:()=>({id:1,tags:[],title:'control'})};(router as any).contextTokens.set('user','context');
   const log=path.join(dir,'dedup-control.jsonl'),prompt=JSON.stringify({log})+'\n你要确定，没有重复发送blog或者公众号';
   try {
-    await (router as any).runTask('user',prompt,{rawText:prompt,rawPaths:[],urls:[],hasMedia:false});
+    await (router as any).runTask('user',prompt,null,undefined,[],'research');
     const invocation=JSON.parse(fs.readFileSync(log,'utf8').trim());
-    assert.match(invocation.input,/不部署 Blog、不创建公众号草稿/);assert(!invocation.input.includes('[机主已授权的默认内容三件套'));
-    const job=store.recentJobs('user')[0];assert.equal(job.status,'complete');assert.equal(job.result_json,'');
+    assert(!invocation.input.includes('[任务边界]'));assert(invocation.input.includes('你要确定，没有重复发送blog或者公众号'));assert(!invocation.input.includes('[机主已授权的默认内容三件套'));
+    assert.equal(store.recentJobs('user').length,0);
     assert(!replies.at(-1)?.includes('✅ Blog'));
   } finally {CONFIG.WORKSPACES_FILE=oldWs;store.close();}
 });
@@ -477,4 +480,31 @@ test('explicit failure compensation takes priority over new queued material and 
     (router as any).running.add('user');await (router as any).runQueued('user');
     assert.equal((router as any).queued.get('user')[0].text,'New material');
   } finally {store.close();}
+});
+
+
+test('an execution follow-up runs the full pipeline on its original source with no fabricated publishing prohibition',async()=>{
+  const oldWs=CONFIG.WORKSPACES_FILE;CONFIG.WORKSPACES_FILE=path.join(dir,'context-pipeline-workspaces.json');
+  fs.writeFileSync(CONFIG.WORKSPACES_FILE,JSON.stringify({default:'blog',workspaces:{blog:{path:dir,description:'test'}}}));
+  const store=new SessionStore(path.join(dir,'context-pipeline.db'),'codex'),dedupInputs:string[]=[],kbInputs:string[]=[];
+  const sender={send:async()=>{},sendTyping:async()=>{}} as unknown as Sender;
+  const log=path.join(dir,'context-pipeline.jsonl'),source=JSON.stringify({log})+'\n来源：arXiv · GEOHunter（11月19日）';
+  store.receive('source-receipt','user','blog',[{type:1,text_item:{text:source}}]);store.attachInbox(['source-receipt'],'');
+  const router=new Router(sender,store,new WorkspaceManager(),{
+    checkDuplicate:async(prompt)=>{dedupInputs.push(prompt);return {file:'/tmp/context-dedup',duplicate:false};},
+    verifyPublication:async()=>({slug:'geohunter',blogUrl:'https://blog.mushroom.cv/blog/geohunter/',mediaId:'verified-draft',banner:'banner.jpg'}),
+  },async(_prompt,context)=>{
+    assert(context.messages.some(m=>m.id==='source-receipt'));
+    return {action:'publication',targets:[{kind:'message',id:'source-receipt'}]};
+  });
+  (router as any).kb={insert:(draft:any)=>{kbInputs.push(draft.raw_text);return {id:1,title:'GEOHunter',tags:[]};}};
+  try {
+    await router.handle({message_id:500,from_user_id:'user',context_token:'context',item_list:[{type:1,text_item:{text:'执行写文章，默认三件套'}}]});
+    await (router as any).flushTurn('user');
+    const job=store.recentJobs('user')[0];assert.equal(store.recentJobs('user').length,1);assert.equal(job.status,'complete');
+    assert.equal(job.prompt,source);assert.equal(job.instruction,'执行写文章，默认三件套');assert.equal(job.kb_confirmed,1);
+    assert.deepEqual(dedupInputs,[source]);assert(kbInputs.every(input=>input===source));
+    const invocation=JSON.parse(fs.readFileSync(log,'utf8').trim());assert(invocation.input.includes('[机主已授权的默认内容三件套'));
+    assert(invocation.input.includes('执行写文章，默认三件套'));assert(!invocation.input.includes('[任务边界]'));assert(!invocation.input.includes('不部署 Blog'));
+  }finally{CONFIG.WORKSPACES_FILE=oldWs;store.close();}
 });

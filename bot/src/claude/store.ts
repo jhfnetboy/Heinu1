@@ -26,9 +26,11 @@ export interface WorkflowJob {
   context_json: string; status: string; attempts: number; error: string;
   next_retry: number; created_at: number; session_uuid: string; provider: AgentProvider;
   kb_confirmed: number; result_json: string;
+  instruction: string;
 }
 export interface InboxReceipt {
   id:string;user_openid:string;workspace:string;items_json:string;
+  provider:AgentProvider;job_id:string;received_at:number;status:string;
 }
 
 export class SessionStore {
@@ -78,6 +80,14 @@ export class SessionStore {
       id TEXT PRIMARY KEY,user_openid TEXT NOT NULL,workspace TEXT NOT NULL,
       items_json TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'received',
       job_id TEXT NOT NULL DEFAULT '',received_at INTEGER NOT NULL
+    )`);
+    const jobCols=(this.db.prepare('PRAGMA table_info(workflow_jobs)').all() as {name:string}[]).map(c=>c.name);
+    if(!jobCols.includes('instruction'))this.db.exec("ALTER TABLE workflow_jobs ADD COLUMN instruction TEXT NOT NULL DEFAULT ''");
+    const inboxCols=(this.db.prepare('PRAGMA table_info(message_inbox)').all() as {name:string}[]).map(c=>c.name);
+    if(!inboxCols.includes('provider'))this.db.exec("ALTER TABLE message_inbox ADD COLUMN provider TEXT NOT NULL DEFAULT 'codex'");
+    this.db.exec(`CREATE TABLE IF NOT EXISTS conversation_replies (
+      id INTEGER PRIMARY KEY,user_openid TEXT NOT NULL,workspace TEXT NOT NULL,provider TEXT NOT NULL,
+      text TEXT NOT NULL,created_at INTEGER NOT NULL
     )`);
     this.db.exec(`CREATE TABLE IF NOT EXISTS reply_contexts (
       user_openid TEXT PRIMARY KEY,context_token TEXT NOT NULL,updated_at INTEGER NOT NULL
@@ -149,8 +159,8 @@ export class SessionStore {
 
   createJob(id:string,user:string,workspace:string,prompt:string,context:unknown,receipts:string[]=[]) {
     return this.db.transaction(()=>{
-      this.db.prepare(`INSERT OR IGNORE INTO workflow_jobs (id,user_openid,workspace,prompt,context_json,status,created_at)
-        VALUES (?,?,?,?,?,'pending',?)`).run(id,user,workspace,prompt,JSON.stringify(context),Date.now());
+      this.db.prepare(`INSERT OR IGNORE INTO workflow_jobs (id,user_openid,workspace,prompt,context_json,status,created_at,provider)
+        VALUES (?,?,?,?,?,'pending',?,?)`).run(id,user,workspace,prompt,JSON.stringify(context),Date.now(),this.preferences(user).provider);
       if (receipts.length) this.attachInbox(receipts,id);
       return this.job(id)!;
     })();
@@ -168,7 +178,7 @@ export class SessionStore {
   claimJob(id:string) {
     return this.db.prepare("UPDATE workflow_jobs SET status='running',attempts=attempts+1 WHERE id=? AND status IN ('failed','blocked','pending')").run(id).changes>0;
   }
-  updateJob(id:string,values:Partial<Pick<WorkflowJob,'status'|'error'|'next_retry'|'session_uuid'|'provider'|'kb_confirmed'|'result_json'>>) {
+  updateJob(id:string,values:Partial<Pick<WorkflowJob,'status'|'error'|'next_retry'|'session_uuid'|'provider'|'kb_confirmed'|'result_json'|'instruction'>>) {
     const entries=Object.entries(values);if (!entries.length) return;
     this.db.prepare(`UPDATE workflow_jobs SET ${entries.map(([k])=>k+'=?').join(',')} WHERE id=?`).run(...entries.map(([,v])=>v),id);
   }
@@ -177,6 +187,26 @@ export class SessionStore {
   }
   requestRetry(id:string) {
     this.db.prepare("UPDATE workflow_jobs SET status='failed',next_retry=-1 WHERE id=? AND status IN ('failed','blocked')").run(id);
+  }
+  continueJob(id:string,user:string,instruction:string) {
+    return this.db.prepare("UPDATE workflow_jobs SET status='pending',instruction=?,next_retry=-1 WHERE id=? AND user_openid=? AND status!='running'")
+      .run(instruction,id,user).changes>0;
+  }
+  recentMessages(user:string,workspace:string,provider:AgentProvider,limit=24):InboxReceipt[] {
+    return (this.db.prepare("SELECT * FROM message_inbox WHERE user_openid=? AND workspace=? AND provider=? AND status!='cancelled' ORDER BY received_at DESC,rowid DESC LIMIT ?")
+      .all(user,workspace,provider,limit) as InboxReceipt[]).reverse();
+  }
+  message(user:string,id:string,workspace:string,provider:AgentProvider):InboxReceipt|undefined {
+    return this.db.prepare("SELECT * FROM message_inbox WHERE user_openid=? AND id=? AND workspace=? AND provider=? AND status!='cancelled'")
+      .get(user,id,workspace,provider) as InboxReceipt|undefined;
+  }
+  rememberReply(user:string,workspace:string,provider:AgentProvider,text:string) {
+    this.db.prepare('INSERT INTO conversation_replies (user_openid,workspace,provider,text,created_at) VALUES (?,?,?,?,?)')
+      .run(user,workspace,provider,text,Date.now());
+  }
+  recentReplies(user:string,workspace:string,provider:AgentProvider):{text:string;created_at:number}[] {
+    return (this.db.prepare('SELECT text,created_at FROM conversation_replies WHERE user_openid=? AND workspace=? AND provider=? ORDER BY id DESC LIMIT 12')
+      .all(user,workspace,provider) as {text:string;created_at:number}[]).reverse();
   }
   saveReplyContext(user:string,token:string) {
     if (!token) return;
@@ -195,8 +225,8 @@ export class SessionStore {
   }
   replySent(id:string) {this.db.prepare("UPDATE reply_outbox SET status='sent' WHERE job_id=?").run(id);}
   receive(id:string,user:string,workspace:string,items:unknown) {
-    return this.db.prepare('INSERT OR IGNORE INTO message_inbox (id,user_openid,workspace,items_json,received_at) VALUES (?,?,?,?,?)')
-      .run(id,user,workspace,JSON.stringify(items),Date.now()).changes>0;
+    return this.db.prepare('INSERT OR IGNORE INTO message_inbox (id,user_openid,workspace,items_json,received_at,provider) VALUES (?,?,?,?,?,?)')
+      .run(id,user,workspace,JSON.stringify(items),Date.now(),this.preferences(user).provider).changes>0;
   }
   pendingInbox():InboxReceipt[] {
     return this.db.prepare("SELECT * FROM message_inbox WHERE status='received' ORDER BY received_at").all() as InboxReceipt[];

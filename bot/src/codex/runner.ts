@@ -13,9 +13,10 @@ export function runCodex(
     const args = [
       'exec', '--json', '--skip-git-repo-check',
       '-c', `approval_policy=${JSON.stringify(CONFIG.CODEX_APPROVAL_POLICY)}`,
-      '-c', `sandbox_mode=${JSON.stringify(CONFIG.CODEX_SANDBOX_MODE)}`,
+      '-c', `sandbox_mode=${JSON.stringify(opts.intentOnly ? 'read-only' : CONFIG.CODEX_SANDBOX_MODE)}`,
       '-c', `model_reasoning_effort=${JSON.stringify(opts.codexReasoningEffort ?? CONFIG.CODEX_REASONING_EFFORT)}`,
     ];
+    if (opts.intentOnly) args.push('--ephemeral', '--ignore-user-config', '-c', 'features.shell_tool=false', '-c', 'web_search="disabled"', '-c', 'project_doc_max_bytes=0');
     const model = opts.codexModel ?? CONFIG.CODEX_MODEL;
     if (model) args.push('--model', model);
     for (const dir of opts.extraDirs ?? []) args.push('--add-dir', dir);
