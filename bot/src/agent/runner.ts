@@ -10,6 +10,7 @@ export interface RunOptions {
   provider?: AgentProvider;
   codexModel?: string;
   codexReasoningEffort?: string;
+  intentOnly?: boolean;
 }
 
 export interface RunEvent {

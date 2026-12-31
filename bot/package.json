@@ -10,7 +10,8 @@
     "setup":   "bash setup.sh",
     "ws":      "tsx src/cli.ts",
     "test": "tsx --test tests/*.test.ts",
-    "smoke:codex": "tsx tests/codex-smoke.ts"
+    "smoke:codex": "tsx tests/codex-smoke.ts",
+    "smoke:intent": "tsx tests/intent-smoke.ts"
   },
   "dependencies": {
     "better-sqlite3": "^12.10.0",

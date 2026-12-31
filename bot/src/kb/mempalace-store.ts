@@ -20,14 +20,27 @@ export { KbRecord, KbDraft } from './store';
 
 const BRIDGE = path.join(__dirname, '../../scripts/mp_bridge.py');
 
-/** Run the bridge script; return parsed JSON. Throws on non-zero exit. */
+/** Run the bridge script; return parsed JSON. Throws on non-zero exit.
+ *  A cold start (CoreML embedder init) or a contended Chroma writer can push a
+ *  call past the timeout while the same call takes ~2s when idle, so a timeout
+ *  or native abort is retried once with a longer budget. Retrying is safe: `add` upserts by
+ *  idempotency_key and the other commands are reads. */
 function bridge<T>(cmd: string, payload: object = {}): T {
-  const input  = JSON.stringify(payload);
-  const stdout = execFileSync(
+  const input = JSON.stringify(payload);
+  const run = (timeout: number) => execFileSync(
     CONFIG.MEMPALACE_PYTHON,
     [BRIDGE, cmd],
-    { input, encoding: 'utf8', timeout: 30_000 },
+    { input, encoding: 'utf8', timeout },
   );
+  let stdout: string;
+  try {
+    stdout = run(45_000);
+  } catch (err) {
+    // Native-library abort (signal) is as transient as a timeout; anything else is a real failure.
+    const e = err as NodeJS.ErrnoException & { signal?: string };
+    if (e.code !== 'ETIMEDOUT' && !e.signal) throw err;
+    stdout = run(120_000);
+  }
   return JSON.parse(stdout) as T;
 }
 

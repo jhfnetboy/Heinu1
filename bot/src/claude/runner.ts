@@ -29,6 +29,7 @@ export function runClaude(
       '--permission-mode', CONFIG.CLAUDE_PERMISSION_MODE,
       '--model', CONFIG.CLAUDE_MODEL,
     ];
+    if (opts.intentOnly) args.push('--tools', '', '--no-session-persistence');
 
     if (opts.sessionId) args.push('--resume', opts.sessionId);
     for (const d of opts.extraDirs ?? []) args.push('--add-dir', d);
